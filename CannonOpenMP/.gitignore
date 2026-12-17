@@ -1,4 +1,9 @@
-# Build outputs - never commit these
+# Visual Studio and build outputs - never commit these
+.vs/
+x64/
+Debug/
+Release/
+*.user
 *.exe
 *.obj
 *.o
