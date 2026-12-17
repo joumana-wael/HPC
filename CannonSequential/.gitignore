@@ -1,0 +1,6 @@
+# Build outputs - never commit these
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
