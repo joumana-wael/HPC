@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <algorithm>
 #include <omp.h>
+#include <string>
 
 using namespace std;
 
@@ -186,6 +187,30 @@ int main()
     }
 
     double end = omp_get_wtime();
+    // Correctness check against a plain multiplication (not timed)
+    string verdict = "skipped (n > 1024)";
+    if (n <= 1024)
+    {
+        vector<double> R(total, 0.0);
+        for (int i = 0; i < n; i++)
+            for (int k = 0; k < n; k++)
+            {
+                double a = A[(size_t)i * n + k];
+                for (int j = 0; j < n; j++)
+                    R[(size_t)i * n + j] += a * B[(size_t)k * n + j];
+            }
+
+        double maxDiff = 0.0;
+        for (size_t x = 0; x < total; x++)
+            maxDiff = max(maxDiff, fabs(R[x] - C[x]));
+
+        verdict = (maxDiff < 1e-6) ? "PASSED (matches plain multiplication)"
+            : "FAILED";
+    }
+
+    double checksum = 0.0;
+    for (size_t x = 0; x < total; x++)
+        checksum += C[x];
 
     // Step 8: Display result only for small matrices
     if (n <= 8)
@@ -201,6 +226,7 @@ int main()
         }
     }
 
+
     // Step 9: Display execution information
     cout << "\n========== OpenMP Results ==========\n";
     cout << "Matrix dimension: " << n << " x " << n << '\n';
@@ -209,6 +235,8 @@ int main()
     cout << "Block size: " << bs << " x " << bs << '\n';
     cout << "Execution time: " << fixed << setprecision(6)
         << (end - start) << " seconds\n";
+    cout << "Checksum of C: " << fixed << setprecision(0) << checksum << '\n';
+    cout << "Correctness check: " << verdict << '\n';
 
     cout << "====================================\n";
 
