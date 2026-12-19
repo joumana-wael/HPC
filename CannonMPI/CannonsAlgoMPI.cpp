@@ -1,6 +1,9 @@
+
 #include <iostream>
 #include <vector>
 #include <cmath>
+#include <cstdlib>
+#include <iomanip>
 #include <mpi.h>
 
 using namespace std;
@@ -45,6 +48,16 @@ void shiftBlock(vector<double>& block,
     block = temp;
 }
 
+// Get the maximum execution time across all processes
+void getMaxTime(double localTime, double& maxTime, MPI_Comm comm)
+{
+    MPI_Reduce(
+        &localTime, &maxTime,
+        1, MPI_DOUBLE, MPI_MAX,
+        0, comm
+    );
+}
+
 int main(int argc, char* argv[])
 {
     MPI_Init(&argc, &argv);
@@ -69,7 +82,7 @@ int main(int argc, char* argv[])
     }
 
     int dims[2] = {q, q};
-    int periods[2] = {1, 1}; // Wraparound enabled
+    int periods[2] = {1, 1};
     int reorder = 0;
 
     MPI_Comm cartComm;
@@ -83,59 +96,89 @@ int main(int argc, char* argv[])
         &cartComm
     );
 
+    int cartRank;
+    MPI_Comm_rank(cartComm, &cartRank);
+
     int coords[2];
 
-    MPI_Cart_coords(cartComm, rank, 2, coords);
+    MPI_Cart_coords(cartComm, cartRank, 2, coords);
 
     int row = coords[0];
     int col = coords[1];
 
-    // Step 2: Read matrix dimension and matrices on process 0
+    // Step 2: Get matrix dimension
 
     int n = 0;
+
+    if (rank == 0)
+    {
+        if (argc > 1)
+        {
+            n = atoi(argv[1]);
+        }
+        else
+        {
+            cout << "Enter matrix dimension n: ";
+            cin >> n;
+        }
+    }
+
+    MPI_Bcast(&n, 1, MPI_INT, 0, cartComm);
+
+    if (n <= 0 || n % q != 0)
+    {
+        if (rank == 0)
+            cout << "Error: n must be positive and divisible by "
+                 << q << "." << endl;
+
+        MPI_Abort(cartComm, 1);
+        return 1;
+    }
+
+    int blockSize = n / q;
+    int blockElements = blockSize * blockSize;
+
+    // Step 3: Generate matrices on process 0
 
     vector<double> A, B, C;
 
     if (rank == 0)
     {
-        cout << "Enter matrix dimension n: ";
-        cin >> n;
-
-        if (n <= 0 || n % q != 0)
-        {
-            cout << "Error: n must be positive and divisible by "
-                 << q << "." << endl;
-
-            MPI_Abort(MPI_COMM_WORLD, 1);
-        }
-
         A.resize(n * n);
         B.resize(n * n);
         C.resize(n * n, 0.0);
 
-        cout << "Enter elements of matrix A:" << endl;
+        srand(42);
 
         for (int i = 0; i < n * n; i++)
-            cin >> A[i];
-
-        cout << "Enter elements of matrix B:" << endl;
-
-        for (int i = 0; i < n * n; i++)
-            cin >> B[i];
+        {
+            A[i] = rand() % 10;
+            B[i] = rand() % 10;
+        }
     }
 
-    MPI_Bcast(&n, 1, MPI_INT, 0, MPI_COMM_WORLD);
-
-    int blockSize = n / q;
-    int blockElements = blockSize * blockSize;
-
-    // Step 3: Distribute matrix blocks among processes
+    // Local blocks
 
     vector<double> localA(blockElements);
     vector<double> localB(blockElements);
     vector<double> localC(blockElements, 0.0);
 
     vector<double> sendA, sendB;
+
+    // Timing variables
+
+    double phaseTimes[4] = {0.0, 0.0, 0.0, 0.0};
+    double maxPhaseTimes[4] = {0.0, 0.0, 0.0, 0.0};
+
+    double totalStart, totalLocal, totalMax;
+
+    MPI_Barrier(cartComm);
+    totalStart = MPI_Wtime();
+
+    // Step 4: Scatter matrix blocks
+
+    MPI_Barrier(cartComm);
+    double t0 = MPI_Wtime();
 
     if (rank == 0)
     {
@@ -186,7 +229,12 @@ int main(int argc, char* argv[])
         0, cartComm
     );
 
-    // Step 4: Initial alignment (skewing)
+    phaseTimes[0] = MPI_Wtime() - t0;
+
+    // Step 5: Initial alignment (skewing)
+
+    MPI_Barrier(cartComm);
+    t0 = MPI_Wtime();
 
     int source, destination;
 
@@ -220,7 +268,12 @@ int main(int argc, char* argv[])
         );
     }
 
-    // Step 5: Perform multiplication and cyclic shifting
+    phaseTimes[1] = MPI_Wtime() - t0;
+
+    // Step 6: Multiplication and cyclic shifting
+
+    MPI_Barrier(cartComm);
+    t0 = MPI_Wtime();
 
     int srcA, dstA, srcB, dstB;
 
@@ -242,9 +295,7 @@ int main(int argc, char* argv[])
             localA, localB, localC, blockSize
         );
 
-        // Shift A one position left
-
-        // Shift B one position up
+        // Shift A one position left and B one position up
 
         if (step < q - 1)
         {
@@ -260,7 +311,12 @@ int main(int argc, char* argv[])
         }
     }
 
-    // Step 6: Gather result blocks
+    phaseTimes[2] = MPI_Wtime() - t0;
+
+    // Step 7: Gather result blocks
+
+    MPI_Barrier(cartComm);
+    t0 = MPI_Wtime();
 
     vector<double> gatheredC;
 
@@ -275,7 +331,7 @@ int main(int argc, char* argv[])
         0, cartComm
     );
 
-    // Step 7: Reconstruct the complete matrix C
+    // Reconstruct the complete matrix C
 
     if (rank == 0)
     {
@@ -302,16 +358,72 @@ int main(int argc, char* argv[])
                 }
             }
         }
+    }
 
-        cout << "\nResult matrix C = A x B:\n";
+    phaseTimes[3] = MPI_Wtime() - t0;
 
-        for (int i = 0; i < n; i++)
+    // Total execution time
+
+    totalLocal = MPI_Wtime() - totalStart;
+
+    // Step 8: Find maximum times across processes
+
+    MPI_Reduce(
+        phaseTimes, maxPhaseTimes,
+        4, MPI_DOUBLE, MPI_MAX,
+        0, cartComm
+    );
+
+    getMaxTime(totalLocal, totalMax, cartComm);
+
+    // Step 9: Print results and performance summary
+
+    if (rank == 0)
+    {
+        // Checksum of C
+
+        long long checksum = 0;
+
+        for (int i = 0; i < n * n; i++)
+            checksum += llround(C[i]);
+
+        // Print matrix only for small inputs
+
+        if (n <= 8)
         {
-            for (int j = 0; j < n; j++)
-                cout << C[i * n + j] << "\t";
+            cout << "\nResult matrix C = A x B:\n";
 
-            cout << endl;
+            for (int i = 0; i < n; i++)
+            {
+                for (int j = 0; j < n; j++)
+                    cout << C[i * n + j] << "\t";
+
+                cout << endl;
+            }
         }
+
+        cout << "\n========== CANNON'S ALGORITHM SUMMARY ==========\n";
+
+        cout << "Matrix size       : " << n << " x " << n << endl;
+        cout << "Number of processes: " << size << endl;
+        cout << "Process grid      : " << q << " x " << q << endl;
+        cout << "Block size        : " << blockSize << " x "
+             << blockSize << endl;
+
+        cout << fixed << setprecision(6);
+
+        cout << "\n--- Maximum phase times (seconds) ---\n";
+
+        cout << "Scatter           : " << maxPhaseTimes[0] << endl;
+        cout << "Alignment         : " << maxPhaseTimes[1] << endl;
+        cout << "Multiplication + shifts: " << maxPhaseTimes[2] << endl;
+        cout << "Gather            : " << maxPhaseTimes[3] << endl;
+
+        cout << "\nTotal execution time: " << totalMax << " seconds" << endl;
+
+        cout << "Checksum          : " << checksum << endl;
+
+        cout << "================================================\n";
     }
 
     MPI_Comm_free(&cartComm);
